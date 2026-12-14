@@ -3,6 +3,14 @@
 use std::time::Duration;
 use tokio::time::Instant;
 
+/// Keep ready frames in the current select poll. Even a timer set for
+/// now can wait for Tokio's next millisecond tick.
+pub async fn wait_until(start: Instant) {
+    if start > Instant::now() {
+        tokio::time::sleep_until(start).await;
+    }
+}
+
 /// Caps encode starts at the configured rate by dropping frames from a faster
 /// source rather than delaying them.
 ///
@@ -53,6 +61,18 @@ impl Pacer {
 mod tests {
     use super::*;
     use tokio::time::advance;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_future_starts_wait_for_the_timer() {
+        use futures_util::FutureExt;
+
+        advance(Duration::from_micros(100)).await;
+        let now = Instant::now();
+        assert!(wait_until(now).now_or_never().is_some());
+        assert!(wait_until(now + PERIOD).now_or_never().is_none());
+        wait_until(now + PERIOD).await;
+        assert!(Instant::now() >= now + PERIOD);
+    }
 
     const PERIOD: Duration = Duration::from_millis(100);
 
