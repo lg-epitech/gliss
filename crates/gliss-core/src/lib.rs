@@ -48,6 +48,60 @@ mod tests {
     }
 
     #[test]
+    fn damage_spans_match_a_tile_grid_across_word_and_row_boundaries() {
+        for (width, height, tile_height) in [
+            (1u16, 1u16, 16usize),
+            (1920, 1080, 16),
+            (1920, 1089, 64),
+            (4096, 512, 16),
+            (4097, 491, 16),
+            (3839, 2159, 64),
+            (65535, 32, 16),
+        ] {
+            let cols = usize::from(width).div_ceil(64);
+            let rows = usize::from(height).div_ceil(tile_height);
+            let mut expected = vec![false; cols * rows];
+            let mut combined = Damage::empty(width, height);
+            for (x, y, w, h) in [
+                (0, 0, 1, 1),
+                (width - 1, height - 1, 100, 100),
+                (62, 15, 5, 2),
+                (256, 32, 513, 25),
+                (0, 96, u16::MAX, 1),
+                (4032, 0, 65, 1),
+                (0, 0, u16::MAX, u16::MAX),
+            ] {
+                let mut part = Damage::empty(width, height);
+                part.mark_rect(x, y, w, h);
+                combined.union_with(&part);
+                if x >= width || y >= height {
+                    continue;
+                }
+                let right = x.saturating_add(w).min(width);
+                let bottom = y.saturating_add(h).min(height);
+                for row in usize::from(y) / tile_height..usize::from(bottom).div_ceil(tile_height) {
+                    for col in usize::from(x) / 64..usize::from(right).div_ceil(64) {
+                        expected[row * cols + col] = true;
+                    }
+                }
+                let mut actual = vec![false; cols * rows];
+                combined.for_each_span(|x, y, w, h| {
+                    assert_eq!((x % 64, y % tile_height), (0, 0));
+                    assert_eq!(h, tile_height.min(usize::from(height) - y));
+                    assert!(w > 0 && x + w <= usize::from(width));
+                    assert!(w.is_multiple_of(64) || x + w == usize::from(width));
+                    for col in x / 64..(x + w).div_ceil(64) {
+                        let bit = &mut actual[y / tile_height * cols + col];
+                        assert!(!*bit);
+                        *bit = true;
+                    }
+                });
+                assert_eq!(actual, expected, "{width}x{height} at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
     fn damage_tracks_multi_word_spans_clamps_bounds_and_handles_oversize_fallback() {
         // 3840x2160 = 60x34 = 2040 tiles, spanning multiple 64-bit bitset words.
         let mut d = Damage::empty(3840, 2160);
@@ -129,7 +183,7 @@ impl Frame {
     }
 }
 
-/// Tile edge length in pixels for [`Damage`] tracking.
+/// Tile width and maximum height in pixels for [`Damage`] tracking.
 ///
 /// 64 is a multiple of both YUV420 2x2 chroma blocks and 16-pixel AVX2 rows,
 /// and 60x34 = 2040 tiles fit in 32 u64 words (256 bytes) for both 3840x2160
@@ -139,12 +193,17 @@ const DAMAGE_WORDS: usize = 32;
 const DAMAGE_MAX_TILES: usize = DAMAGE_WORDS * 64;
 
 /// Compact tile-level dirty region for a framebuffer.
+///
+/// Tiles are 64 pixels wide and 16 pixels high when that grid fits in
+/// 2048 bits. Larger displays use 64-pixel rows or full-frame damage.
+/// Use the dimensions returned by [`Damage::for_each_span`] for each span.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Damage {
     width: u16,
     height: u16,
     tiles_x: u16,
     tiles_y: u16,
+    row_shift: u8,
     full: bool,
     bits: [u64; DAMAGE_WORDS],
 }
@@ -152,13 +211,22 @@ pub struct Damage {
 impl Damage {
     pub fn empty(width: u16, height: u16) -> Self {
         let tiles_x = width.div_ceil(DAMAGE_TILE as u16);
-        let tiles_y = height.div_ceil(DAMAGE_TILE as u16);
+        // Short rows keep small edits and horizontal strips from dirtying
+        // 64 scanlines. At 1080p the finer grid uses 30 * 68 = 2040 bits.
+        let row_shift =
+            if usize::from(tiles_x) * usize::from(height.div_ceil(16)) <= DAMAGE_MAX_TILES {
+                4
+            } else {
+                6
+            };
+        let tiles_y = height.div_ceil(1 << row_shift);
         let full = usize::from(tiles_x) * usize::from(tiles_y) > DAMAGE_MAX_TILES;
         Self {
             width,
             height,
             tiles_x,
             tiles_y,
+            row_shift,
             full,
             bits: [0; DAMAGE_WORDS],
         }
@@ -188,9 +256,9 @@ impl Damage {
             return;
         }
         let x0 = usize::from(x) / DAMAGE_TILE;
-        let y0 = usize::from(y) / DAMAGE_TILE;
+        let y0 = usize::from(y) >> self.row_shift;
         let x1 = (usize::from(x) + usize::from(width) - 1) / DAMAGE_TILE;
-        let y1 = (usize::from(y) + usize::from(height) - 1) / DAMAGE_TILE;
+        let y1 = (usize::from(y) + usize::from(height) - 1) >> self.row_shift;
         let max_tx = usize::from(self.tiles_x).saturating_sub(1);
         let max_ty = usize::from(self.tiles_y).saturating_sub(1);
         let x1 = x1.min(max_tx);
@@ -233,8 +301,8 @@ impl Damage {
     }
 
     /// Calls `f(x, y, width, height)` for disjoint pixel spans covering every
-    /// dirty tile. All coordinates are tile-aligned on the start and clamped
-    /// to `(self.width, self.height)` on the end.
+    /// dirty tile. Starts are aligned to the grid (64 pixels horizontally,
+    /// 16 or 64 vertically). Ends are clipped to the framebuffer.
     pub fn for_each_span(&self, mut f: impl FnMut(usize, usize, usize, usize)) {
         let w = usize::from(self.width);
         let h = usize::from(self.height);
@@ -248,9 +316,30 @@ impl Damage {
         let tx_count = usize::from(self.tiles_x);
         let ty_count = usize::from(self.tiles_y);
         for ty in 0..ty_count {
-            let y0 = ty * DAMAGE_TILE;
-            let y1 = (y0 + DAMAGE_TILE).min(h);
+            let y0 = ty << self.row_shift;
+            let y1 = ((ty + 1) << self.row_shift).min(h);
             let row_base = ty * tx_count;
+            if tx_count <= 64 {
+                // A row can straddle two words. Mask off the next row before
+                // extracting runs of adjacent dirty tiles.
+                let word = row_base / 64;
+                let offset = row_base % 64;
+                let mut row = self.bits[word] >> offset;
+                if offset + tx_count > 64 {
+                    row |= self.bits[word + 1] << (64 - offset);
+                }
+                row &= u64::MAX >> (64 - tx_count);
+                while row != 0 {
+                    let start = row.trailing_zeros();
+                    let len = (row >> start).trailing_ones();
+                    let x0 = start as usize * DAMAGE_TILE;
+                    let x1 = ((start + len) as usize * DAMAGE_TILE).min(w);
+                    f(x0, y0, x1 - x0, y1 - y0);
+                    // Adding the lowest set bit carries through its whole run.
+                    row &= row.wrapping_add(1 << start);
+                }
+                continue;
+            }
             let mut tx = 0;
             while tx < tx_count {
                 let idx = row_base + tx;
