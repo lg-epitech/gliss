@@ -17,6 +17,7 @@ export class GlissClient {
       if(!state.enabled&&this.audioRequested){this.audioRequested=false;this.audioControl(false);}
       this.onEvent(state);
     });this.audioRequested=false;
+    this.motion=null;this.motionFrame=null;
     this.bindInput();
   }
   async connect() {
@@ -28,7 +29,7 @@ export class GlissClient {
     socket.onclose=event=>{
       if(epoch!==this.epoch)return;
       ++this.epoch;this.pendingPaint?.();decoder.close();
-      this.keys.clear();this.buttons=0;this.pendingInputs.clear();this.pixelInputs.clear();
+      this.cancelMotion();this.keys.clear();this.buttons=0;this.pendingInputs.clear();this.pixelInputs.clear();
       this.profilingStart=null;this.profiler?.stop('disconnect');
       this.audioRequested=false;this.audio.dispose();this.onStatus('Desktop disconnected');
       this.onEvent({type:'close',code:event.code,reason:event.reason});
@@ -115,7 +116,7 @@ export class GlissClient {
     if(this.pixelInputs.size>1024)this.pixelInputs.clear();
     if(pixelEcho)this.pixelInputs.set(id&0xffffff,performance.now());
     this.socket.send(JSON.stringify({...input,id}));
-    if(input.type==='pointer'){this.point={x:input.x,y:input.y};this.buttons=input.buttons&7;}
+    if(input.type==='pointer'){this.motion=null;this.point={x:input.x,y:input.y};this.buttons=input.buttons&7;}
     return id;
   }
   audioControl(enabled,codec=this.audio.codec??'pcm'){
@@ -146,7 +147,13 @@ export class GlissClient {
   }
   stopProfiling(){this.profilingStart=null;return this.profiler?.stop()??null;}
   readProbe(){return decodeProbe((x,y)=>this.ctx.getImageData(x,y,1,1).data);}
+  cancelMotion(){
+    this.motion=null;
+    if(this.motionFrame!==null)cancelAnimationFrame(this.motionFrame);
+    this.motionFrame=null;
+  }
   release() {
+    this.cancelMotion();
     for(const keysym of this.keys.values())this.send({type:'key',keysym,down:false});
     this.keys.clear();const heldButtons=this.buttons;this.buttons=0;
     if(heldButtons)this.send({type:'pointer',...this.point,buttons:0});
@@ -161,13 +168,30 @@ export class GlissClient {
   dispose(){try{this.disconnect();}finally{this.listeners.abort();}}
   bindInput(){
     const canvas=this.canvas,{signal}=this.listeners;
-    const coordinates=e=>{const r=canvas.getBoundingClientRect();return{x:Math.max(0,Math.min(canvas.width-1,Math.floor((e.clientX-r.left)*canvas.width/r.width))),y:Math.max(0,Math.min(canvas.height-1,Math.floor((e.clientY-r.top)*canvas.height/r.height)))};};
+    const coordinates=(e,r=canvas.getBoundingClientRect())=>{return{x:Math.max(0,Math.min(canvas.width-1,Math.floor((e.clientX-r.left)*canvas.width/r.width))),y:Math.max(0,Math.min(canvas.height-1,Math.floor((e.clientY-r.top)*canvas.height/r.height)))};};
     const button=e=>[1,4,2][e.button]||0;
     canvas.addEventListener('pointerdown',e=>{e.preventDefault();canvas.focus();canvas.setPointerCapture(e.pointerId);this.point=coordinates(e);this.buttons|=button(e);this.send({type:'pointer',...this.point,buttons:this.buttons});},{signal});
     canvas.addEventListener('pointerup',e=>{e.preventDefault();this.point=coordinates(e);this.buttons&=~button(e);this.send({type:'pointer',...this.point,buttons:this.buttons});},{signal});
     canvas.addEventListener('pointercancel',()=>this.release(),{signal});
-    let motion=null,scheduled=false;
-    canvas.addEventListener('pointermove',e=>{motion=coordinates(e);if(!scheduled){scheduled=true;requestAnimationFrame(()=>{scheduled=false;if(motion){this.point=motion;motion=null;this.send({type:'pointer',...this.point,buttons:this.buttons});}});}},{signal});
+    // Raw motion can arrive before the browser batches pointermove for paint.
+    // Send the first position immediately, then sample only the newest event
+    // per frame. Read layout once per send, even with a high-rate mouse.
+    const flushMotion=()=>{
+      this.motionFrame=null;
+      if(!this.motion)return;
+      const event=this.motion;
+      this.motion=null;
+      const rect=canvas.getBoundingClientRect();
+      if(!rect.width||!rect.height)return;
+      const point=coordinates(event,rect);
+      this.send({type:'pointer',...point,buttons:this.buttons});
+      this.motionFrame=requestAnimationFrame(flushMotion);
+    };
+    const move='onpointerrawupdate' in window?'pointerrawupdate':'pointermove';
+    canvas.addEventListener(move,e=>{
+      this.motion=e;
+      if(this.motionFrame===null)flushMotion();
+    },{signal});
     canvas.addEventListener('contextmenu',e=>e.preventDefault(),{signal});
     canvas.addEventListener('wheel',e=>{e.preventDefault();this.point=coordinates(e);const mask=e.deltaY?e.deltaY<0?8:16:e.deltaX<0?32:64;this.send({type:'pointer',...this.point,buttons:this.buttons|mask});this.send({type:'pointer',...this.point,buttons:this.buttons});},{passive:false,signal});
     canvas.addEventListener('keydown',e=>{e.preventDefault();let symbol=keysyms[e.key];if(e.location===2&&symbol>=0xffe1&&symbol<=0xffeb)symbol++;if(symbol===undefined&&[...e.key].length===1){const code=e.key.codePointAt(0);symbol=code<=255?code:0x01000000|code;}symbol=this.keys.get(e.code)??symbol;if(symbol!==undefined){this.keys.set(e.code,symbol);this.send({type:'key',keysym:symbol,down:true});}},{signal});

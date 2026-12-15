@@ -1795,7 +1795,7 @@ where
             }
             _ = tokio::time::sleep_until(source_ended.unwrap_or(eligible)), if source_ended.is_some() => break,
             _ = tokio::time::sleep_until(resync_due.unwrap_or(eligible)), if resync_due.is_some() => {}
-            _ = tokio::time::sleep_until(start), if ready && hold != scheduler::Hold::Acknowledgement => {
+            _ = pacer::wait_until(start), if ready && hold != scheduler::Hold::Acknowledgement => {
                 // The oldest frame may have become overdue during the wait.
                 if window.link_hold(session_now()) != scheduler::Hold::None { continue; }
                 pacer.started();

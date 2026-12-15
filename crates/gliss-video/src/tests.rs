@@ -441,3 +441,34 @@ fn prepared_frame_can_be_reencoded_as_idr_after_reset_and_rejects_unprepared() {
     assert_eq!(parsed_resync.sequence, 3);
     assert_eq!(parsed_resync.input_id, 10);
 }
+
+#[test]
+fn partial_updates_match_full_encodes_across_short_tile_rows() {
+    // At 30 tiles per row the third row spans two words. Exercise both
+    // sides of that split, odd chroma edges and the clipped bottom row.
+    let mut frame = Frame::new(1920, 1080).unwrap();
+    let mut partial = VideoEncoder::with_bitrate(1920, 1080, 30, 8_000_000).unwrap();
+    let mut full = VideoEncoder::with_bitrate(1920, 1080, 30, 8_000_000).unwrap();
+    assert_eq!(
+        partial.encode(&frame, 0, 0).unwrap(),
+        full.encode(&frame, 0, 0).unwrap()
+    );
+    for (sequence, x, y) in [(1, 255u16, 33u16), (2, 1917, 1077), (3, 63, 15)] {
+        let mut damage = Damage::empty(frame.width, frame.height);
+        for row in y..y + 3 {
+            for col in x..x + 3 {
+                let offset = (usize::from(row) * 1920 + usize::from(col)) * 4;
+                frame.pixels[offset..offset + 3].copy_from_slice(&[200, 80, 5]);
+                damage.mark_rect(col, row, 1, 1);
+            }
+        }
+        let packet = partial
+            .encode_damaged(&frame, &damage, sequence, 0)
+            .unwrap();
+        let reference = full.encode(&frame, sequence, 0).unwrap();
+        assert_eq!(partial.yuv.y(), full.yuv.y());
+        assert_eq!(partial.yuv.u(), full.yuv.u());
+        assert_eq!(partial.yuv.v(), full.yuv.v());
+        assert_eq!(packet, reference);
+    }
+}

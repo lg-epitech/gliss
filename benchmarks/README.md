@@ -1,5 +1,15 @@
 # Measurements
 
+[Where Distribox waited for a frame](../docs/distribox-latency.md) measures
+mouse input through Chromium, both relays and QEMU to Canvas. The
+[latency archive](distribox-latency-2026-12-14.tar.gz) includes the raw samples,
+profiling code, replay drivers and chart generator.
+
+[Shorter damage rows for Distribox](../docs/distribox-damage-rows.md) compares
+rectangle marking, I420 preparation, H.264 compression and live streaming.
+The [December 14 archive](distribox-damage-rows-2026-12-14.tar.gz) includes
+the rectangle traces, runners, raw samples and chart generator.
+
 The November 27 archive contains six paired native replays, the QEMU rectangle
 fixtures, and before/after runs through both Distribox relays at 8 and 2 Mbit/s.
 It includes the replay drivers and chart generator.
