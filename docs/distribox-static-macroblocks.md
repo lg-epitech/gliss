@@ -18,7 +18,7 @@ An earlier answer stays valid in three cases:
 - If the residual quantized to nothing at one quantizer, it does so at every higher one. OpenH264's quantizer thresholds never decrease from QP 3 up, and Gliss uses 28 to 46.
 - If intra prediction lost to skipping, it loses again while the neighbouring pixels it reads are the same and its bits cost at least as much.
 
-While typing, 92% of macroblocks are now answered this way and 17 per frame get the full search. Page turns change much more of the screen, and 54% are answered.
+While typing, 92% of macroblocks are now answered this way. Of the other 650 per frame, 17 were written and go straight to OpenH264, and the rest are tested for skipping again, mostly because rate control moved to a finer quantizer. Page turns change much more of the screen, and 54% are answered.
 
 ## Replay
 
