@@ -472,3 +472,69 @@ fn partial_updates_match_full_encodes_across_short_tile_rows() {
         assert_eq!(packet, reference);
     }
 }
+
+/// `native/static_skip.cpp` must not change a single packet. Small edits, idle
+/// frames, moving content, bitrate steps and resets reach each of its answers.
+#[test]
+fn unchanged_macroblocks_encode_as_plain_openh264_does() {
+    for (seed, (width, height)) in [(640, 368), (322, 182), (1920, 1080), (48, 400), (16, 16)]
+        .into_iter()
+        .cycle()
+        .take(15)
+        .enumerate()
+    {
+        let mut state = 0x9e37_79b9_u32.wrapping_mul(seed as u32 + 1);
+        let mut random = move |below: usize| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state as usize % below
+        };
+        let mut plain = VideoEncoder::with_bitrate(width, height, 30, 4_000_000).unwrap();
+        // SAFETY: the state came from `RawEncoder::new` and nothing used it yet.
+        unsafe { gliss_static_skip_free(plain.encoder.skip) };
+        plain.encoder.skip = std::ptr::null_mut();
+        let mut encoder = VideoEncoder::with_bitrate(width, height, 30, 4_000_000).unwrap();
+        assert!(!encoder.encoder.skip.is_null());
+
+        let (w, h) = (usize::from(width), usize::from(height));
+        let mut frame = scene(width, height, 0);
+        for step in 0..150 {
+            let mut damage = Damage::empty(width, height);
+            for _ in 0..[0, 1, 1, 3][random(4)] {
+                let limit = if random(12) == 0 { w.max(h) } else { 40 };
+                let (x, y) = (random(w), random(h));
+                let (bw, bh) = (1 + random(limit.min(w - x)), 1 + random(limit.min(h - y)));
+                let kind = random(4);
+                for row in y..y + bh {
+                    for column in x..x + bw {
+                        let light = match kind {
+                            0 => 128,
+                            1 => ((column * 7 + row * 3 + step) % 256) as u8,
+                            2 => (random(3) * 120) as u8,
+                            // Damage without a change.
+                            _ => continue,
+                        };
+                        let at = 4 * (row * w + column);
+                        frame.pixels[at..at + 3].copy_from_slice(&[light, light / 2, 255 - light]);
+                    }
+                }
+                damage.mark_rect(x as u16, y as u16, bw as u16, bh as u16);
+            }
+            for encoder in [&mut plain, &mut encoder] {
+                match step {
+                    40 => encoder.set_bitrate(200_000),
+                    80 => encoder.set_bitrate(4_000_000),
+                    100 => encoder.reset(),
+                    _ => {}
+                }
+            }
+            let expected = plain.encode_damaged(&frame, &damage, step as u32, 0);
+            let actual = encoder.encode_damaged(&frame, &damage, step as u32, 0);
+            assert!(
+                actual.unwrap() == expected.unwrap(),
+                "{width}x{height} frame {step} differs"
+            );
+        }
+    }
+}

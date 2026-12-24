@@ -37,7 +37,13 @@ struct YuvPlanes {
     y: Vec<u8>,
     u: Vec<u8>,
     v: Vec<u8>,
+    /// One byte per macroblock, not zero if it was written since the last encode.
+    changed: Vec<u8>,
     initialized: bool,
+}
+
+fn macroblocks(width: usize, height: usize) -> usize {
+    width.div_ceil(16) * height.div_ceil(16)
 }
 
 impl YuvPlanes {
@@ -50,6 +56,7 @@ impl YuvPlanes {
             y: vec![0; luma],
             u: vec![0; chroma],
             v: vec![0; chroma],
+            changed: vec![1; macroblocks(width, height)],
             initialized: false,
         }
     }
@@ -67,13 +74,19 @@ impl YuvPlanes {
                 bh: h,
             };
             convert_rgba_rect_to_i420(rgba, w, rect, &mut self.y, &mut self.u, &mut self.v);
+            self.changed.fill(1);
             self.initialized = true;
             return;
         }
         let y_plane = &mut self.y;
         let u_plane = &mut self.u;
         let v_plane = &mut self.v;
+        let changed = &mut self.changed;
+        let stride = w.div_ceil(16);
         damage.for_each_span(|x0, y0, bw, bh| {
+            for row in y0 / 16..(y0 + bh).div_ceil(16) {
+                changed[row * stride + x0 / 16..row * stride + (x0 + bw).div_ceil(16)].fill(1);
+            }
             let rect = Rect { x0, y0, bw, bh };
             convert_rgba_rect_to_i420(rgba, w, rect, y_plane, u_plane, v_plane);
         });
@@ -320,6 +333,25 @@ struct RawEncoder {
     api: OpenH264API,
     ptr: *mut ISVCEncoder,
     initialized: bool,
+    skip: *mut StaticSkip,
+}
+
+/// State of `native/static_skip.cpp`.
+#[repr(C)]
+struct StaticSkip {
+    _opaque: [u8; 0],
+}
+
+unsafe extern "C" {
+    fn gliss_static_skip_new(macroblocks: i32) -> *mut StaticSkip;
+    fn gliss_static_skip_free(skip: *mut StaticSkip);
+    fn gliss_encode_frame(
+        encoder: *mut ISVCEncoder,
+        skip: *mut StaticSkip,
+        changed: *const u8,
+        source: *const SSourcePicture,
+        info: *mut SFrameBSInfo,
+    ) -> std::ffi::c_int;
 }
 
 // SAFETY: `RawEncoder` exclusively owns its single-threaded `ISVCEncoder`
@@ -341,6 +373,9 @@ impl Drop for RawEncoder {
             }
             self.ptr = std::ptr::null_mut();
         }
+        // SAFETY: `skip` came from `gliss_static_skip_new`, or is null, and is
+        // freed once, after the encoder that used it.
+        unsafe { gliss_static_skip_free(self.skip) };
     }
 }
 
@@ -358,6 +393,12 @@ impl RawEncoder {
             api,
             ptr,
             initialized: false,
+            skip: std::ptr::null_mut(),
+        };
+        // SAFETY: the count is positive, and `raw` frees what this returns. A
+        // null result only leaves unchanged macroblocks to OpenH264.
+        raw.skip = unsafe {
+            gliss_static_skip_new(macroblocks(usize::from(width), usize::from(height)) as i32)
         };
         // SAFETY: `raw.ptr` is non-null and valid until `Drop`.
         unsafe {
@@ -511,12 +552,16 @@ impl RawEncoder {
             bPsnrV: false,
         };
         // SAFETY: `self.ptr` is initialized and `src` points into live `yuv` planes
-        // for the full duration of `EncodeFrame`.
+        // for the full duration of `EncodeFrame`. `changed` has one byte for each
+        // of the macroblocks `self.skip` was made for.
         let status = unsafe {
-            let encode = (**self.ptr)
-                .EncodeFrame
-                .context("OpenH264 missing EncodeFrame vtable entry")?;
-            encode(self.ptr, &raw const src, &raw mut bs)
+            gliss_encode_frame(
+                self.ptr,
+                self.skip,
+                yuv.changed.as_ptr(),
+                &raw const src,
+                &raw mut bs,
+            )
         };
         ensure!(status == 0, "Encode H.264 frame failed ({status})");
         Ok(bs)
@@ -709,6 +754,7 @@ impl VideoEncoder {
         let timestamp_ms =
             (self.encoded_frames.saturating_mul(1000) / u64::from(self.timing.fps)) as i64;
         let bs = self.encoder.encode_frame(&self.yuv, timestamp_ms)?;
+        self.yuv.changed.fill(0);
         ensure!(
             bs.eFrameType != videoFrameTypeSkip,
             "Unexpected skipped encoder output"
