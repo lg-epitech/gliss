@@ -1,5 +1,11 @@
 # Measurements
 
+[Encoding only what changed](../docs/distribox-static-macroblocks.md) compares
+H.264 encoding CPU with and without reusing results for unchanged macroblocks,
+in a replay and through both Distribox relays. The
+[December 24 archive](distribox-static-macroblocks-2026-12-24.tar.gz) includes
+the replay, raw samples and chart generator.
+
 [Where Distribox waited for a frame](../docs/distribox-latency.md) measures
 mouse input through Chromium, both relays and QEMU to Canvas. The
 [latency archive](distribox-latency-2026-12-14.tar.gz) includes the raw samples,
