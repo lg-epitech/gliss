@@ -465,9 +465,11 @@ name = "gliss-video"
 version = "0.1.0-beta.4"
 dependencies = [
  "anyhow",
+ "cc",
  "gliss-core",
  "openh264",
  "openh264-sys2",
+ "serde_json",
 ]
 
 [[package]]
